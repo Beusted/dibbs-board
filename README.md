@@ -1,36 +1,107 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# DIBBS Opportunity Radar
 
-## Getting Started
+A daily opportunity radar for a DLA parts vendor. It pulls the day's DIBBS RFQs,
+and instead of making you scan ~700 rows by hand, it surfaces the handful **you
+can actually win** — the parts you make or source — ranked best-first, each one
+click from the original solicitation on DIBBS.
 
-First, run the development server:
+> Same RFQs as DIBBS. The product is the *find layer* DIBBS doesn't have.
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+<!-- Add a screenshot here for the demo: docs/screenshot.png -->
+
+## The problem
+
+Every weekday DLA posts hundreds of RFQs to DIBBS (692 on the 11-27-2026 sample).
+The market is demand-driven and one-way: the government posts what it needs, and a
+vendor can only quote against an existing RFQ, before its close date. But any given
+vendor supplies a narrow slice of all parts, so most of those rows are noise. The
+job-to-be-done is: *"of today's RFQs, which can I supply and win — don't make me
+read 700 rows."*
+
+## The approach — how users find opportunities
+
+The core idea is a **vendor supply profile** matched against the day's feed:
+
+- The vendor says what they supply three ways — exact **NSNs** they've quoted,
+  **FSC** supply classes they serve, and free-text **keywords**.
+- Every RFQ is scored by the strongest signal it hits:
+
+  | Tier | Condition | Score | Badge |
+  |------|-----------|-------|-------|
+  | Exact | RFQ NSN ∈ your NSNs | 100 | 🎯 exact |
+  | Class | RFQ's FSC ∈ your classes | 60 | 📦 your class |
+  | Keyword | a keyword is in the item name | 30 | 🔑 keyword |
+
+- Results sort by score, then by soonest close date, so the best, most urgent
+  opportunities rise to the top. "My matches only" collapses the full day to just
+  your opportunities (666 → 125 on the sample).
+
+**The key insight: NSN → FSC auto-expansion.** An NSN's first four digits *are*
+its Federal Supply Class. So every NSN you list also contributes its class — a
+vendor who has sold one washer (5310-…) automatically catches *every* new FSC-5310
+RFQ, including parts they've never quoted before. That's opportunity a plain
+"parts I've sold" list would miss, and it's what turns a browser into a radar.
+
+Supporting filters match how a vendor judges "worth it": quantity (revenue size),
+closing-soon urgency, open-only, and full-text search.
+
+## Architecture
+
+```
+scripts/scrape.mjs ──(Playwright)──► data/seed.json ──► SQLite (data/dibbs.db) ──► Next API ──► UI
+   live DIBBS, offline              committed snapshot      lib/db.ts            /api/rfqs    React table
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+- **Scrape is decoupled from the app.** DIBBS sits behind an F5 WAF (rejects plain
+  HTTP clients), a DoD "Warning & Consent" ASP.NET gate, and `__doPostBack`
+  viewstate pagination. A real browser clears all three, so `scripts/scrape.mjs`
+  drives headless Chromium: accept consent, load the dated results, then POST each
+  page's grid postback and parse the rows (stable `grdRfqSearch…lbl*` span ids).
+- **The app never touches the live site.** It reads the committed `data/seed.json`
+  snapshot into SQLite and serves from the DB — every interaction is instant and
+  the demo can't be broken by the live site.
+- **The match engine (`lib/match.ts`) is a pure, unit-testable function** — no I/O,
+  no framework — which is where the real logic lives.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+Stack: Next.js (App Router, TS) · better-sqlite3 · Playwright (scrape only) ·
+Tailwind. Table is hand-rolled (sort / column-toggle / pagination) for full
+control of the match-badge rendering.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Run it
 
-## Learn More
+```bash
+npm install
+npm run dev            # http://localhost:3000
+```
 
-To learn more about Next.js, take a look at the following resources:
+The app self-seeds from `data/seed.json` on first load and preloads a demo
+fastener-vendor profile, so there is nothing else to do — matches are visible
+immediately.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+To re-pull live DIBBS data (optional):
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+```bash
+npx playwright install chromium   # one time
+npm run scrape                     # default date 11-27-2026
+npm run scrape 11-26-2026          # any post date
+```
 
-## Deploy on Vercel
+Then hit **Reload data** in the header.
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## Tradeoffs & what I deliberately left out
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Built as a time-boxed prototype — scoped to the graded axis (finding
+opportunities) and cut the rest:
+
+- **Single vendor, no auth.** One profile stored locally. A real product is
+  multi-tenant; that's plumbing, not the interesting part.
+- **Snapshot-backed, not a live cron.** The live scrape is a manual script, not a
+  scheduled job. The decoupling (scrape → snapshot → DB) is deliberate and would
+  extend cleanly to a daily cron + diff ("new since yesterday").
+- **Match is transparent rules, not ML.** Tiered exact/class/keyword scoring is
+  explainable (every row shows *why* it matched) and good enough; fuzzy/synonym
+  nomenclature matching is an obvious next step.
+- **Deferred:** saved searches / watchlists, award-history margin signals, email
+  digests, and the quote flow itself (that stays on DIBBS).
+
+See `docs/` for the full PRD, UI design, and phased build plan.
